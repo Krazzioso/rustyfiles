@@ -1,0 +1,22 @@
+name: B01 Windows transfer verification
+
+on:
+  push:
+    branches: [fix/b01-transfer-collisions]
+
+permissions:
+  contents: read
+
+jobs:
+  collisions:
+    if: github.repository == 'Krazzioso/rustyfiles'
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the original inventory failure and corrected Windows transfers
+        shell: pwsh
+        run: ./scripts/verify-b01.ps1
