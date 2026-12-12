@@ -5,15 +5,32 @@ Short rules for a tool that writes code here (and for the person driving it). Th
 
 ## Before you write anything
 
-1. **Work from today's `main` of `gelenmedya/rustyfiles`.** Fixes land every day. In a fork, `origin`
-   is the fork, and its `main` is usually behind, so name the real repository:
-   `git fetch https://github.com/gelenmedya/rustyfiles main && git rebase FETCH_HEAD`.
-   Read the code as it is there, not the released version the issue was written against.
-2. **Check that the work is still open.** Read the whole issue, its last comments included, and search
-   the open and recently merged pull requests for the same fix (`gh pr list --state all --search "<issue number or words>"`).
-   Several pull requests have repeated a fix that was already on `main`.
+1. **Work from the assigned branch of `Krazzioso/rustyfiles`.** This is an independently maintained fork.
+   Do not fetch and merge, rebase onto, or synchronize with `gelenmedya/rustyfiles` unless the owner
+   explicitly authorizes a particular upstream import. The upstream repository may be read for research;
+   it is not the source of truth for this fork. Do not open upstream pull requests or issues without approval.
+2. **Check that the work is still needed in this fork.** Read relevant issues and comments, inspect the
+   assigned branch, and check existing local pull requests for duplicate work. Upstream fixes can inform
+   the investigation but are not automatically incorporated.
 3. **Find the cause before the fix.** Reproduce the problem, or measure it, and say in the pull request
    what the cause was. A change that makes the symptom go away without a named cause is not taken.
+
+## Fork development controls
+
+- Frozen source baseline: `de17f27a978006527ae471cc26259fee708a058c`
+  (`baseline/upstream-2026-12-12`). Preserve it; do not rewrite or synchronize this branch.
+- Keep `main` unchanged until the owner approves an integration. Use a task branch from
+  `development` and review changes there before merging. Do not force-push or publish releases.
+- Initial gate: audit upstream-controlled app updates (Windows and macOS), pending update
+  application, add-on catalogues, package identities, release workflows and external dependencies.
+  Do not install or publish a modified build until the applicable update and installation paths
+  are isolated and the owner has approved testing. Keep dependencies pinned; do not blindly
+  replace third-party source URLs or disable security checks.
+- Verify the unchanged baseline with a locked build and tests before attributing failures to
+  changes. Use disposable folders and settings, not personal files. No real shell replacement
+  or registry takeover during initial testing. A static review or an unexecuted test is not a pass.
+- Retain the MIT license, upstream copyright and applicable third-party notices. Be explicit
+  about what is inherited and what this fork changes.
 
 ## What goes into a pull request
 
@@ -55,7 +72,7 @@ cargo run -p rf-app --bin rustyfiles -- C:\some\folder
   administrator rights as part of a test.
 - Add a test for logic that can break (parsing, sorting, file operations). Tests that measure speed
   depend on the machine: if one fails, run it alone before believing it, and never loosen its limit.
-- **A test fails?** Run it on a clean `main` first. If it fails there too it is not yours: say so in
+- **A test fails?** Run it on the frozen baseline or the unchanged task base first. If it fails there too it is not yours: say so in
   the pull request, and do not "fix", skip or delete it on the way.
 - **What CI runs on a pull request:** `cargo test --workspace`, a release build
   (`cargo build --release -p rf-app -p rf-dialog`), and a release build for Windows on ARM with
