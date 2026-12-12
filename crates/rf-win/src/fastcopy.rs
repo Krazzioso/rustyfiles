@@ -222,17 +222,17 @@ impl Plan {
     }
 
     fn visit(&mut self, src: &Path, dst: &Path, meta: &std::fs::Metadata, rename: bool) -> Result<(), HasLink> {
-        // already planned by another source of this transfer (same name from two folders)
-        if self.taken.contains(&key(dst)) {
-            let free = self.free_name(dst, meta.is_dir());
-            return self.visit(src, &free, meta, rename);
-        }
         let there = std::fs::symlink_metadata(dst).ok();
         // the destination IS the source, reached by another path (Z: and \\nas\share, a
         // junction, subst): nothing to do. As a conflict, "Replace" wrote the file over itself
         // and a move then deleted the "source", the only copy.
         if there.is_some() && same_file(src, dst) {
             return Ok(());
+        }
+        // Check aliases first: a reserved name can already exist after the rename phase.
+        if self.taken.contains(&key(dst)) {
+            let free = self.free_name(dst, meta.is_dir());
+            return self.visit(src, &free, meta, rename);
         }
         match there {
             None if rename => {
@@ -314,7 +314,13 @@ impl Plan {
     fn resolve(&mut self, answers: &[Resolve]) {
         let conflicts = std::mem::take(&mut self.conflicts);
         for ((c, mut job), r) in conflicts.into_iter().zip(answers.iter().cloned()) {
-            let r = if r == Resolve::Replace && c.mismatched() { Resolve::KeepBoth } else { r };
+            // D01: Replace applies to the file already there, never to another arrival.
+            // Claim it only on Replace, so a Skip leaves it for the next answer.
+            let r = if r == Resolve::Replace && (c.mismatched() || !self.taken.insert(key(&job.dst))) {
+                Resolve::KeepBoth
+            } else {
+                r
+            };
             match r {
                 Resolve::Skip => {}
                 Resolve::Replace => {
@@ -377,8 +383,8 @@ fn check_tree(dir: &Path) -> Result<(), HasLink> {
 }
 
 /// Plans `sources` into `dest_dir`: what goes where, and what clashes.
-fn plan(sources: &[PathBuf], dest_dir: &Path, rename: bool) -> Plan {
-    let mut p = Plan::default();
+fn plan(sources: &[PathBuf], dest_dir: &Path, rename: bool, taken: HashSet<String>) -> Plan {
+    let mut p = Plan { taken, ..Default::default() };
     for s in sources {
         p.top(s, dest_dir, rename);
     }
@@ -671,6 +677,8 @@ pub struct Outcome {
     pub failed: Vec<(PathBuf, PathBuf)>,
     /// Top-level sources the shell should transfer whole.
     pub whole: Vec<PathBuf>,
+    // Outputs a shell retry must not overwrite, including earlier phases and resumed jobs.
+    reserved: HashSet<String>,
     copied: Vec<(PathBuf, PathBuf)>,
     src_dirs: Vec<PathBuf>,
     cancelled: bool,
@@ -680,7 +688,14 @@ pub struct Outcome {
 /// = a move on one volume). Everything it can't do is in the returned leftovers. The journal is
 /// returned open: the caller closes it once `finish` is done (a crash before that leaves it).
 fn execute(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Tracker, threads: usize, rename: bool) -> (Outcome, Option<Jr>) {
-    let mut p = plan(sources, dest_dir, rename);
+    // D01: the rename phase of a mixed-volume move can already have delivered
+    // files or entire folders. Reserve them before descending into any merges.
+    let taken = if kind == Transfer::Move && !rename {
+        tracker.results.lock().unwrap().iter().map(|(_, dst)| key(dst)).collect()
+    } else {
+        HashSet::new()
+    };
+    let mut p = plan(sources, dest_dir, rename, taken);
     if !p.conflicts.is_empty() {
         let list: Vec<Conflict> = p.conflicts.iter().map(|c| c.0.clone()).collect();
         let answers = match &tracker.ask {
@@ -688,8 +703,8 @@ fn execute(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Track
             None => Some(vec![Resolve::KeepBoth; list.len()]),
         };
         match answers {
-            Some(a) => p.resolve(&a),
-            None => return (Outcome { cancelled: true, ..Default::default() }, None),
+            Some(a) if a.len() == list.len() => p.resolve(&a),
+            _ => return (Outcome { cancelled: true, ..Default::default() }, None),
         }
     }
     p.jobs = order(std::mem::take(&mut p.jobs));
@@ -773,9 +788,26 @@ fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr
         .into_inner()
         .unwrap()
         .into_iter()
-        .filter_map(|i| jobs[i].dst.parent().map(|d| (jobs[i].src.clone(), d.to_path_buf())))
+        .filter_map(|i| {
+            let j = &jobs[i];
+            // The failed job didn't take its output. The shell can retry its own
+            // name, but mustn't fall back onto a different job's output.
+            p.taken.remove(&key(&j.dst));
+            j.dst.parent().map(|d| (j.src.clone(), d.to_path_buf()))
+        })
         .collect();
     let done_indices = done.into_inner().unwrap();
+    if !failed.is_empty() {
+        // A numbered peer also competed for the original name (e.g. Keep Both).
+        for &i in &done_indices {
+            let j = &jobs[i];
+            if j.src.file_name() != j.dst.file_name() {
+                if let Some(name) = j.src.file_name() {
+                    p.taken.insert(key(&j.dst.with_file_name(name)));
+                }
+            }
+        }
+    }
     let done_pairs: HashSet<(&Path, &Path)> = done_indices.iter().map(|&i| (jobs[i].src.as_path(), jobs[i].dst.as_path())).collect();
     let job_pairs: HashSet<(&Path, &Path)> = jobs.iter().map(|j| (j.src.as_path(), j.dst.as_path())).collect();
     let undo: Vec<(PathBuf, PathBuf)> = p
@@ -791,7 +823,8 @@ fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr
         .collect();
     let mut copied = already;
     copied.extend(done_indices.into_iter().filter(|&i| jobs[i].op == Op::Copy).map(|i| (jobs[i].src.clone(), jobs[i].dst.clone())));
-    Outcome { undo, failed, whole: p.whole, copied, src_dirs: p.src_dirs, cancelled }
+    let reserved = if failed.is_empty() && p.whole.is_empty() { HashSet::new() } else { p.taken };
+    Outcome { undo, failed, whole: p.whole, reserved, copied, src_dirs: p.src_dirs, cancelled }
 }
 
 /// Tells the shell once about each folder a transfer changed: the sources' folders, then the destination. Once per folder, not per
@@ -858,9 +891,43 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: A
     Ok(ok && !tracker.cancel.load(Ordering::Relaxed))
 }
 
+fn competing_files(path: &Path) -> anyhow::Error {
+    let message = crate::tr::tr("Aktarım tamamlanamadı. Birden fazla öğe aynı hedef adını kullanıyor. Kaynakları ve hedefi kontrol edin: {path}");
+    anyhow::anyhow!("{}", message.replace("{path}", &path.display().to_string()))
+}
+
+/// D01: the shell uses the source name, losing any numbering. Reserve all retry
+/// names before handing it anything. A whole folder can also overwrite a child.
+fn check_retries(out: &mut Outcome, dest: &Path) -> anyhow::Result<()> {
+    for (src, dir) in &out.failed {
+        if let Some(name) = src.file_name() {
+            if !out.reserved.insert(key(&dir.join(name))) {
+                return Err(competing_files(src));
+            }
+        }
+    }
+    if !out.whole.is_empty() {
+        let mut roots = HashSet::new();
+        for src in &out.whole {
+            if let Some(name) = src.file_name() {
+                if !roots.insert(key(&dest.join(name))) {
+                    return Err(competing_files(src));
+                }
+            }
+        }
+        for dst in &out.reserved {
+            let path = Path::new(dst);
+            if path.ancestors().any(|p| roots.contains(&key(p))) {
+                return Err(competing_files(path));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// After our engine: the shell for the leftovers, verification, and for moves the removal of
 /// what was moved.
-fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tracker>, out: Outcome) -> anyhow::Result<bool> {
+fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tracker>, mut out: Outcome) -> anyhow::Result<bool> {
     tracker.results.lock().unwrap().extend(out.undo.iter().cloned());
     if out.cancelled || tracker.cancel.load(Ordering::Relaxed) {
         return Ok(false);
@@ -874,6 +941,7 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
     // counted and the verification and (for a move) the removal of the verified sources still happen, then the user is told how many
     // items are left (`PartlyDone`), instead of being told nothing changed while the copies sit at the destination.
     let mut left = 0usize;
+    check_retries(&mut out, dest_dir)?;
     if !out.whole.is_empty() {
         ok &= absorb_no_shell(crate::fileops::transfer_tracked(kind, &out.whole, dest_dir, tracker.clone()), out.whole.len(), &mut left)?;
     }
@@ -1139,6 +1207,13 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
                 }
             }
             _ => {}
+        }
+    }
+    // Older journals can still contain the two D01 writers. Check even completed
+    // entries before replay or cleanup, since their sources may already be gone.
+    for j in &jobs {
+        if !p.taken.insert(key(&j.dst)) {
+            return Err(competing_files(&j.dst));
         }
     }
     let mut already = Vec::new();
@@ -1533,7 +1608,7 @@ mod tests {
         std::fs::write(dst.join("kaynak/kök.txt"), b"eski").unwrap();
         set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
         let t = answering(Resolve::Replace);
-        let mut p = plan(std::slice::from_ref(&src), &dst, false);
+        let mut p = plan(std::slice::from_ref(&src), &dst, false, HashSet::new());
         let list: Vec<Conflict> = p.conflicts.iter().map(|c| c.0.clone()).collect();
         p.resolve(&vec![Resolve::Replace; list.len()]);
         p.jobs = order(std::mem::take(&mut p.jobs));
@@ -1815,6 +1890,34 @@ mod tests {
     }
 
     #[test]
+    fn the_copy_phase_cannot_replace_a_folder_delivered_by_the_rename_phase() {
+        // Exercise both move phases on one disposable volume, as in the next test.
+        let b = base("d01-phases");
+        let (a, c, dst) = (b.join("left/docs"), b.join("right/docs"), b.join("dest"));
+        for d in [&a, &c, &dst] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(a.join("report.txt"), b"left").unwrap();
+        std::fs::write(c.join("report.txt"), b"right").unwrap();
+        std::fs::write(dst.join("sentinel"), b"untouched").unwrap();
+        let t = Arc::new(answering(Resolve::Replace));
+        for (src, rename) in [(&a, true), (&c, false)] {
+            let sources = std::slice::from_ref(src);
+            let (out, jr) = execute(Transfer::Move, sources, &dst, &t, 1, rename);
+            assert!(crate::engine_guard::with_no_shell(|| finish(Transfer::Move, sources, &dst, &t, out)).unwrap());
+            if let Some(j) = jr {
+                j.close();
+            }
+        }
+        assert!(!a.exists() && !c.exists());
+        assert_eq!(std::fs::read(dst.join("docs/report.txt")).unwrap(), b"left");
+        assert_eq!(std::fs::read(dst.join("docs (2)/report.txt")).unwrap(), b"right");
+        assert_eq!(std::fs::read(dst.join("sentinel")).unwrap(), b"untouched");
+        assert_eq!(*t.results.lock().unwrap(), vec![(a, dst.join("docs")), (c, dst.join("docs (2)"))]);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
     fn move_deletes_sources_only_after_everything_arrived() {
         let base = base("fastmove");
         let (src, keep, dst) = (base.join("kaynak"), base.join("kopya-referans"), base.join("hedef"));
@@ -1956,6 +2059,7 @@ mod tests {
             undo: vec![pair.clone()],
             failed: vec![(src.join("locked.txt"), dst.clone())],
             whole: vec![src.join("tree")],
+            reserved: HashSet::from([key(&pair.1)]),
             copied: vec![pair],
             src_dirs: Vec::new(),
             cancelled: false,
@@ -2036,7 +2140,7 @@ mod tests {
         std::fs::File::options().write(true).open(&dst_file).unwrap().set_modified(mtime).unwrap();
 
         set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
-        let mut p = plan(std::slice::from_ref(&src_file), &dst, false);
+        let mut p = plan(std::slice::from_ref(&src_file), &dst, false, HashSet::new());
         let len = p.conflicts.len();
         p.resolve(&vec![Resolve::Replace; len]);
         let jr = journal_start(Transfer::Move, false, Verify::Quick, std::slice::from_ref(&src_file), &dst, &p).expect("journal");
@@ -2058,7 +2162,7 @@ mod tests {
         std::fs::write(src.join("sub/f.txt"), b"data").unwrap();
 
         set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
-        let p = plan(std::slice::from_ref(&src), &dst, false);
+        let p = plan(std::slice::from_ref(&src), &dst, false, HashSet::new());
         let jr = journal_start(Transfer::Move, false, Verify::Quick, std::slice::from_ref(&src), &dst, &p).expect("journal");
         let journal = jr.path.clone();
         drop(jr);
