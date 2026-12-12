@@ -96,7 +96,18 @@ impl Batch {
         let t = Arc::new(t);
         let result = with_no_shell(|| transfer(kind, &self.sources, &self.dest, t.clone()));
         assert_eq!(asked.load(Ordering::Relaxed), expect_question);
-        assert_eq!(inventory(&self.root), expected, "unexpected payload or path after {result:?}");
+        let actual = inventory(&self.root);
+        // The Windows baseline must fail for the specific lost-payload inventory.
+        // A fixture error or an unrelated difference cannot satisfy that gate.
+        if kind == Transfer::Move && matches!(&result, Ok(true)) {
+            let lost_first = BTreeMap::from([
+                (self.root.join("sentinel.bin"), b"unrelated".to_vec()),
+                (self.folder.join("sentinel.txt"), b"leave this alone".to_vec()),
+                (self.folder.join("report.txt"), b"RIGHT incoming 27182818".to_vec()),
+            ]);
+            assert_ne!(actual, lost_first, "D01 inventory: both sources gone, only RIGHT arrived after Ok(true)");
+        }
+        assert_eq!(actual, expected, "unexpected payload or path after {result:?}");
         let mut reported = t.results.lock().unwrap().clone();
         reported.sort();
         pairs.sort();
