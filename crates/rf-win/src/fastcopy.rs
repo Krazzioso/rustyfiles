@@ -1219,6 +1219,14 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     let mut already = Vec::new();
     let mut index = Vec::new();
     for (i, mut j) in jobs.into_iter().enumerate() {
+        // D01: a copy-phase journal doesn't include the earlier rename phase.
+        // The shell cannot honor a different resolved name. Block its basename
+        // even when the only job in this journal is the numbered arrival.
+        if let Some(name) = j.src.file_name() {
+            if j.dst.file_name() != Some(name) {
+                p.taken.insert(key(&j.dst.with_file_name(name)));
+            }
+        }
         let src_there = std::fs::symlink_metadata(&j.src).is_ok();
         let dst_there = std::fs::symlink_metadata(&j.dst).is_ok();
         match j.op {
@@ -1887,6 +1895,61 @@ mod tests {
         assert_eq!(std::fs::read(gone.join("resim.jpg")).unwrap(), b"jpg");
         assert!(!dst.join("resim.jpg").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Two actual transfer phases on one volume. The second journal is the one
+    // execute writes: its only job is a numbered copy, not the earlier rename.
+    #[test]
+    fn resume_cannot_retry_a_numbered_copy_under_the_first_phases_name() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let b = base("d01-resume-phase");
+        let (first, second, dst, t) = first_arrival(&b);
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&second).unwrap();
+        let (out, jr) = execute(Transfer::Move, std::slice::from_ref(&second), &dst, &t, 1, false);
+        assert_eq!(out.failed, vec![(second.clone(), dst.clone())]);
+        let jr = jr.expect("copy phase journal");
+        let journal = jr.path.clone();
+        drop(jr); // interrupt before finish
+        let saved = load(&journal).unwrap();
+        assert!(!saved.rename);
+        assert_eq!(saved.info.sources, vec![second.clone()]);
+        assert_eq!((saved.info.files, saved.info.done), (1, 0));
+        let job = saved.records.iter().find(|r| r[0] == "J").unwrap();
+        assert_eq!(&job[1..3], &["c", "0"]);
+        assert_eq!(job[5], ps(&dst.join("report (2).txt")));
+
+        let fresh = Arc::new(tracker());
+        let err = crate::engine_guard::with_no_shell(|| resume(&journal, fresh.clone())).unwrap_err();
+        drop(held);
+        assert_eq!(err.to_string(), competing_files(&second).to_string(), "must refuse before the shell");
+        assert!(fresh.results.lock().unwrap().is_empty());
+        assert!(!journal.exists());
+        check_arrivals(&first, &second, &dst);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    fn first_arrival(b: &Path) -> (PathBuf, PathBuf, PathBuf, Arc<Tracker>) {
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        for name in ["a", "b", "dst"] {
+            std::fs::create_dir(b.join(name)).unwrap();
+        }
+        let (first, second, dst) = (b.join("a/report.txt"), b.join("b/report.txt"), b.join("dst"));
+        std::fs::write(&first, b"first arrival").unwrap();
+        std::fs::write(&second, b"second source").unwrap();
+        std::fs::write(dst.join("sentinel"), b"unrelated").unwrap();
+        let t = Arc::new(tracker());
+        assert!(crate::engine_guard::with_no_shell(|| transfer(Transfer::Move, std::slice::from_ref(&first), &dst, t.clone())).unwrap());
+        assert!(!first.exists());
+        assert_eq!(*t.results.lock().unwrap(), vec![(first.clone(), dst.join("report.txt"))]);
+        (first, second, dst, t)
+    }
+
+    fn check_arrivals(first: &Path, second: &Path, dst: &Path) {
+        assert!(!first.exists());
+        assert_eq!(std::fs::read(dst.join("report.txt")).unwrap(), b"first arrival");
+        assert_eq!(std::fs::read(second).unwrap(), b"second source");
+        assert!(!dst.join("report (2).txt").exists());
+        assert_eq!(std::fs::read(dst.join("sentinel")).unwrap(), b"unrelated");
     }
 
     #[test]
