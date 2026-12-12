@@ -679,6 +679,7 @@ pub struct Outcome {
     pub whole: Vec<PathBuf>,
     // Outputs a shell retry must not overwrite, including earlier phases and resumed jobs.
     reserved: HashSet<String>,
+    rename: bool,
     copied: Vec<(PathBuf, PathBuf)>,
     src_dirs: Vec<PathBuf>,
     cancelled: bool,
@@ -710,7 +711,7 @@ fn execute(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Track
     p.jobs = order(std::mem::take(&mut p.jobs));
     let jr = journal_start(kind, rename, tracker.verify_mode(), sources, dest_dir, &p);
     let n = p.jobs.len();
-    let out = run_jobs(p, tracker, threads, jr.as_ref().map(|j| (j, (0..n).collect::<Vec<_>>())), Vec::new());
+    let out = run_jobs(p, rename, tracker, threads, jr.as_ref().map(|j| (j, (0..n).collect::<Vec<_>>())), Vec::new());
     (out, jr)
 }
 
@@ -718,7 +719,7 @@ fn execute(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Track
 /// `journal`: where finished jobs are recorded, with each job's index in the journal.
 /// `already`: (source, copy) pairs done before (a resumed job), checked and finished like the
 /// rest.
-fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr, Vec<usize>)>, already: Vec<(PathBuf, PathBuf)>) -> Outcome {
+fn run_jobs(mut p: Plan, rename: bool, tracker: &Tracker, threads: usize, journal: Option<(&Jr, Vec<usize>)>, already: Vec<(PathBuf, PathBuf)>) -> Outcome {
     for d in &p.dirs {
         if let Err(e) = std::fs::create_dir(d) {
             if e.kind() != std::io::ErrorKind::AlreadyExists {
@@ -824,7 +825,7 @@ fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr
     let mut copied = already;
     copied.extend(done_indices.into_iter().filter(|&i| jobs[i].op == Op::Copy).map(|i| (jobs[i].src.clone(), jobs[i].dst.clone())));
     let reserved = if failed.is_empty() && p.whole.is_empty() { HashSet::new() } else { p.taken };
-    Outcome { undo, failed, whole: p.whole, reserved, copied, src_dirs: p.src_dirs, cancelled }
+    Outcome { undo, failed, whole: p.whole, reserved, rename, copied, src_dirs: p.src_dirs, cancelled }
 }
 
 /// Tells the shell once about each folder a transfer changed: the sources' folders, then the destination. Once per folder, not per
@@ -928,7 +929,17 @@ fn check_retries(out: &mut Outcome, dest: &Path) -> anyhow::Result<()> {
 /// After our engine: the shell for the leftovers, verification, and for moves the removal of
 /// what was moved.
 fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tracker>, mut out: Outcome) -> anyhow::Result<bool> {
-    tracker.results.lock().unwrap().extend(out.undo.iter().cloned());
+    let mut retries = check_retries(&mut out, dest_dir);
+    // D01: the Status Center builds Move Undo from results even on failure.
+    // Refusing a retry stops before verification and removal. Only actual
+    // renames and ordinary copies are complete at this point.
+    if retries.is_err() && kind == Transfer::Move && !out.rename {
+        if !out.copied.is_empty() {
+            retries = retries.map_err(|e| e.context(crate::tr::tr("Bu aşamada kopyalanan dosyaların asılları silinmedi.")));
+        }
+    } else {
+        tracker.results.lock().unwrap().extend(out.undo.iter().cloned());
+    }
     if out.cancelled || tracker.cancel.load(Ordering::Relaxed) {
         return Ok(false);
     }
@@ -941,7 +952,7 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
     // counted and the verification and (for a move) the removal of the verified sources still happen, then the user is told how many
     // items are left (`PartlyDone`), instead of being told nothing changed while the copies sit at the destination.
     let mut left = 0usize;
-    check_retries(&mut out, dest_dir)?;
+    retries?;
     if !out.whole.is_empty() {
         ok &= absorb_no_shell(crate::fileops::transfer_tracked(kind, &out.whole, dest_dir, tracker.clone()), out.whole.len(), &mut left)?;
     }
@@ -1271,7 +1282,7 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     let jr = Jr { w: Mutex::new((w, Instant::now())), path: journal.to_path_buf() };
     tracker.set_verify(l.info.verify);
     let threads = if l.rename { 4 } else { threads_for(&l.info.sources, &l.info.dest) };
-    let out = run_jobs(p, &tracker, threads, Some((&jr, index)), already);
+    let out = run_jobs(p, l.rename, &tracker, threads, Some((&jr, index)), already);
     let kind = if l.rename { Transfer::Move } else { l.info.kind };
     let r = finish(kind, &l.info.sources, &l.info.dest, &tracker, out);
     // done, failed or cancelled by the user: either way nothing is left to resume
@@ -1953,6 +1964,58 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_copy_phase_only_records_completed_moves_for_undo() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let b = base("d01-partial-history");
+        let (first, second, dst, t) = first_arrival(&b);
+        let good = b.join("b/good.txt");
+        std::fs::write(&good, b"copied only").unwrap();
+        let sources = [good.clone(), second.clone()];
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&second).unwrap();
+        let (out, jr) = execute(Transfer::Move, &sources, &dst, &t, 1, false);
+        drop(held);
+        let jr = jr.expect("copy phase journal");
+        let journal = jr.path.clone();
+        assert_eq!(out.copied, vec![(good.clone(), dst.join("good.txt"))]);
+        assert_eq!(out.failed, vec![(second.clone(), dst.clone())]);
+        let err = crate::engine_guard::with_no_shell(|| finish(Transfer::Move, &sources, &dst, &t, out)).unwrap_err();
+        jr.close();
+        assert!(!journal.exists());
+        assert!(format!("{err:#}").contains(&competing_files(&second).to_string()));
+        check_arrivals(&first, &second, &dst);
+        assert_eq!(std::fs::read(&good).unwrap(), b"copied only");
+        assert_eq!(std::fs::read(dst.join("good.txt")).unwrap(), b"copied only");
+        // Status Center passes exactly these pairs to Move Undo, even on error.
+        assert_eq!(*t.results.lock().unwrap(), vec![(first, dst.join("report.txt"))]);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn whole_folder_retry_cannot_cover_an_arrival_but_a_sibling_is_allowed() {
+        for (name, collides) in [("TREE", true), ("tree-sibling", false)] {
+            let b = base("d01-whole");
+            let (src, dst, mut out) = done_by_us(&b);
+            let child = dst.join(name).join("nested.txt");
+            std::fs::create_dir(child.parent().unwrap()).unwrap();
+            std::fs::write(&child, b"already here").unwrap();
+            std::fs::write(src.join("tree/nested.txt"), b"waiting for shell").unwrap();
+            out.reserved.insert(key(&child));
+            let t = Arc::new(tracker());
+            let err = crate::engine_guard::with_no_shell(|| finish(Transfer::Copy, &[], &dst, &t, out)).unwrap_err();
+            if collides {
+                assert_eq!(err.to_string(), competing_files(Path::new(&key(&child))).to_string());
+            } else {
+                let partial = err.downcast_ref::<crate::engine_guard::PartlyDone>().expect("safe retry reached the no-shell guard");
+                assert_eq!(partial.left, Some(2));
+            }
+            assert_eq!(std::fs::read(&child).unwrap(), b"already here");
+            assert_eq!(std::fs::read(src.join("tree/nested.txt")).unwrap(), b"waiting for shell");
+            assert_eq!(*t.results.lock().unwrap(), vec![(src.join("done.txt"), dst.join("done.txt"))]);
+            let _ = std::fs::remove_dir_all(&b);
+        }
+    }
+
+    #[test]
     fn the_copy_phase_cannot_replace_a_folder_delivered_by_the_rename_phase() {
         // Exercise both move phases on one disposable volume, as in the next test.
         let b = base("d01-phases");
@@ -2123,6 +2186,7 @@ mod tests {
             failed: vec![(src.join("locked.txt"), dst.clone())],
             whole: vec![src.join("tree")],
             reserved: HashSet::from([key(&pair.1)]),
+            rename: false,
             copied: vec![pair],
             src_dirs: Vec::new(),
             cancelled: false,
